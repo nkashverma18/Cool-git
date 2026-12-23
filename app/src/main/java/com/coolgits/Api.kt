@@ -7,7 +7,7 @@ import org.json.*
 import java.util.Base64
 import java.util.zip.*
 
-private val http = OkHttpClient()
+private val http = OkHttpClient.Builder().readTimeout(120, java.util.concurrent.TimeUnit.SECONDS).build()
 
 fun call(url: String, token: String, method: String = "GET", body: JSONObject? = null): String {
   val req = Request.Builder().url(url).header("Authorization", "Bearer $token")
@@ -34,13 +34,20 @@ class Repo(private val token: String, name: String) {
     return Triple(head, tree, all.getJSONArray("tree").objects().filter { it.getString("type") == "blob" })
   }
 
+  fun read(path: String): Pair<String, ByteArray> {
+    val f = snapshot().third.first { it.getString("path") == path }
+    check(f.optLong("size") < 20_000_000) { "File is over 20 MB" }
+    val sha = f.getString("sha")
+    return sha to Base64.getMimeDecoder().decode(get("/git/blobs/$sha").getString("content"))
+  }
+
   fun files() = snapshot().third.map { it.getString("path") }
 
   private fun entry(path: String, mode: String, sha: Any) =
     JSONObject().put("path", path).put("mode", mode).put("type", "blob").put("sha", sha)
 
   /** All staged changes go into one commit, never forced. */
-  fun save(changes: List<Change>) {
+  fun save(changes: List<Change>, message: String) {
     val (head, tree, all) = snapshot()
     val old = all.associateBy { it.getString("path") }
     val taken = old.keys.toMutableSet()
@@ -56,6 +63,11 @@ class Repo(private val token: String, name: String) {
           val f = src(c.path); free(c.to)
           out.put(entry(c.to, f.getString("mode"), f.getString("sha")))
           out.put(entry(c.path, f.getString("mode"), JSONObject.NULL))
+        }
+        "edit" -> {
+          val f = src(c.path)
+          check(f.getString("sha") == c.to) { "${c.path} changed on GitHub. Discard and edit again." }
+          out.put(entry(c.path, f.getString("mode"), blob(c.data!!)))
         }
         "upload" -> { free(c.path); out.put(entry(c.path, "100644", blob(c.data!!))) }
         "zip" -> {
@@ -73,7 +85,7 @@ class Repo(private val token: String, name: String) {
       }
     }
     val newTree = post("/git/trees", JSONObject().put("base_tree", tree).put("tree", out)).getString("sha")
-    val commit = post("/git/commits", JSONObject().put("message", "Cool Gits: ${changes.size} change(s)")
+    val commit = post("/git/commits", JSONObject().put("message", message.ifBlank { "Cool Gits: ${changes.size} change(s)" })
       .put("tree", newTree).put("parents", JSONArray().put(head))).getString("sha")
     call("$base/git/refs/heads/$branch", token, "PATCH", JSONObject().put("sha", commit))
   }
@@ -81,15 +93,55 @@ class Repo(private val token: String, name: String) {
 
 class Change(val type: String, val path: String, val to: String = "", val data: ByteArray? = null, val from: List<String> = emptyList())
 
+private fun provider(key: String) = when {
+  key.startsWith("AIza") || key.startsWith("AQ.") -> "Google" to "https://generativelanguage.googleapis.com/v1beta/openai"
+  key.startsWith("nvapi-") -> "NVIDIA" to "https://integrate.api.nvidia.com/v1"
+  key.startsWith("gsk_") -> "Groq" to "https://api.groq.com/openai/v1"
+  key.startsWith("sk-or-") -> "OpenRouter" to "https://openrouter.ai/api/v1"
+  else -> error("Add a Google, NVIDIA, Groq or OpenRouter key first")
+}
+
 /** Returns provider name and its models. */
 fun checkAiKey(key: String): Pair<String, List<String>> {
-  val (name, url) = when {
-    key.startsWith("AIza") || key.startsWith("AQ.") -> "Google" to "https://generativelanguage.googleapis.com/v1beta/openai/models"
-    key.startsWith("nvapi-") -> "NVIDIA" to "https://integrate.api.nvidia.com/v1/models"
-    key.startsWith("gsk_") -> "Groq" to "https://api.groq.com/openai/v1/models"
-    key.startsWith("sk-or-") -> "OpenRouter" to "https://openrouter.ai/api/v1/models"
-    else -> error("Only Google, NVIDIA, Groq or OpenRouter keys work")
+  val (name, url) = provider(key)
+  if (name == "OpenRouter") call("$url/key", key)
+  return name to JSONObject(call("$url/models", key)).getJSONArray("data").objects().map { it.getString("id") }
+}
+
+fun askAi(key: String, model: String, instruction: String, file: String): String {
+  val url = provider(key).second
+  check(model.isNotEmpty()) { "Tap the key icon, fetch models and pick one" }
+  fun msg(role: String, text: String) = JSONObject().put("role", role).put("content", text)
+  val body = JSONObject().put("model", model.removePrefix("models/")).put("messages", JSONArray()
+    .put(msg("system", "Edit the file as asked. Reply with the full new file only, no explanation, no code fences."))
+    .put(msg("user", "Instruction: $instruction\n\nFile:\n$file")))
+  val choice = JSONObject(call("$url/chat/completions", key, "POST", body)).getJSONArray("choices").getJSONObject(0)
+  check(choice.optString("finish_reason") != "length") { "AI reply was cut off. Try a smaller file." }
+  val out = choice.getJSONObject("message").getString("content")
+  return if (out.startsWith("```")) out.substringAfter('\n').substringBeforeLast("```") else out
+}
+
+fun unzip(bytes: ByteArray): List<Pair<String, ByteArray>> {
+  val out = mutableListOf<Pair<String, ByteArray>>()
+  var total = 0
+  ZipInputStream(bytes.inputStream()).use { zip ->
+    val buf = ByteArray(8192)
+    while (true) {
+      val e = zip.nextEntry ?: break
+      val parts = e.name.split('/')
+      if (e.isDirectory || e.name.startsWith("/") || ".." in parts || ".git" in parts) continue
+      val data = java.io.ByteArrayOutputStream()
+      while (true) {
+        val n = zip.read(buf)
+        if (n < 0) break
+        total += n
+        check(total < 20_000_000) { "Zip is over 20 MB when opened" }
+        data.write(buf, 0, n)
+      }
+      out.add(e.name to data.toByteArray())
+      check(out.size <= 200) { "Zip has more than 200 files" }
+    }
   }
-  if (name == "OpenRouter") call("https://openrouter.ai/api/v1/key", key)
-  return name to JSONObject(call(url, key)).getJSONArray("data").objects().map { it.getString("id") }
+  check(out.isNotEmpty()) { "No files found in this zip" }
+  return out
 }

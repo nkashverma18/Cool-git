@@ -121,7 +121,7 @@ class MainActivity : ComponentActivity() {
               }
             }
           }
-          page.startsWith("repo:") -> Files(Repo(token, page.drop(5)), busy, pending[page].orEmpty(), { pending[page] = it }) { w, d -> io(w, d) }
+          page.startsWith("repo:") -> Files(Repo(token, page.drop(5)), (store.getString("ai", "")!!) to (store.getString("model", "")!!), busy, pending[page].orEmpty(), { pending[page] = it }) { w, d -> io(w, d) }
           page == "profile" -> user?.let {
             AsyncImage(it.getString("avatar_url"), "Profile photo", Modifier.size(96.dp).clip(CircleShape))
             Text(it.optString("name").takeUnless { n -> n == "null" || n.isBlank() } ?: it.getString("login"), fontFamily = Cool, fontSize = 26.sp)
@@ -138,11 +138,16 @@ class MainActivity : ComponentActivity() {
             var result by remember { mutableStateOf<Pair<String, List<String>>?>(null) }
             Text("Paste a Google, NVIDIA, Groq or OpenRouter key. It is stored encrypted on this phone.")
             OutlinedTextField(k, { k = it }, Modifier.fillMaxWidth(), label = { Text("API key") }, visualTransformation = PasswordVisualTransformation())
-            Jelly("Fetch models", busy) { val key = k.trim(); io({ checkAiKey(key) }) { result = it; store.edit().putString("ai", key).apply() } }
+            Jelly("Fetch models", busy) { val key = k.trim(); io({ checkAiKey(key) }) { result = it; store.edit().putString("ai", key).remove("model").apply() } }
             if (busy) Skeleton()
             result?.let { (p, m) ->
               Text("$p: ${m.size} models", fontFamily = Cool, fontSize = 20.sp)
-              LazyColumn { items(m) { Text(it, Modifier.padding(vertical = 8.dp)) } }
+              var model by remember { mutableStateOf(store.getString("model", "")!!) }
+              Text("Tap a model to use it for AI edit")
+              LazyColumn(contentPadding = PaddingValues(bottom = 90.dp)) {
+                items(m) { Text(it, Modifier.fillMaxWidth().clickable { model = it; store.edit().putString("model", it).apply() }.padding(vertical = 10.dp),
+                  color = if (it == model) Cornflower else LocalContentColor.current) }
+              }
             }
           }
         }
@@ -154,7 +159,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @OptIn(ExperimentalLayoutApi::class)
-@Composable fun Files(repo: Repo, busy: Boolean, staged: List<Change>, stage: (List<Change>) -> Unit,
+@Composable fun Files(repo: Repo, ai: Pair<String, String>, busy: Boolean, staged: List<Change>, stage: (List<Change>) -> Unit,
   io: (() -> List<String>, (List<String>) -> Unit) -> Unit) {
   var files by remember { mutableStateOf<List<String>?>(null) }
   var picked by remember { mutableStateOf(setOf<String>()) }
@@ -186,6 +191,57 @@ class MainActivity : ComponentActivity() {
   }
   fun add(c: List<Change>) { stage(staged + c); picked = emptySet(); saved = false }
   LaunchedEffect(Unit) { io({ repo.files() }) { files = it } }
+  var editing by remember { mutableStateOf<Pair<String, String>?>(null) }
+  var text by remember { mutableStateOf("") }
+  var ask by remember { mutableStateOf("") }
+  var message by remember { mutableStateOf("") }
+  var making by remember { mutableStateOf<String?>(null) }
+  var working by remember { mutableStateOf(false) }
+  fun <T> task(work: () -> T, done: (T) -> Unit) {
+    scope.launch {
+      working = true; note = ""
+      try { done(withContext(Dispatchers.IO) { work() }) } catch (e: Exception) { note = e.message ?: "Failed" }
+      working = false
+    }
+  }
+  fun exists(p: String) = files.orEmpty().any { it == p || it.startsWith("$p/") } || staged.any { it.path == p }
+  making?.let { kind ->
+    var name by remember { mutableStateOf("") }
+    AlertDialog(onDismissRequest = { making = null }, title = { Text("New $kind") },
+      text = { OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true) },
+      confirmButton = { Jelly("Create") {
+        val n = name.trim().trim('/')
+        val path = if (dir.isEmpty()) n else "$dir/$n"
+        if (n.isEmpty() || ".." in n.split('/')) note = "Enter a valid name"
+        else if (exists(path)) note = "$path already exists"
+        else if (kind == "folder") add(listOf(Change("upload", "$path/.gitkeep", data = ByteArray(0))))
+        else { editing = path to ""; text = "" }
+        making = null
+      } })
+  }
+  val opened = editing
+  if (opened != null) {
+    val (path, sha) = opened
+    BackHandler { editing = null }
+    Column(Modifier.fillMaxSize().padding(bottom = 90.dp), Arrangement.spacedBy(8.dp)) {
+      Text(path, fontFamily = Cool, fontSize = 20.sp)
+      OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth().weight(1f), enabled = !working,
+        textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp))
+      OutlinedTextField(ask, { ask = it }, Modifier.fillMaxWidth(), label = { Text("Ask AI (sends this file to your provider)") })
+      if (note.isNotEmpty()) Text(note, color = Cornflower)
+      Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Jelly("AI edit", working) { if (ask.isNotBlank()) task({ askAi(ai.first, ai.second, ask, text) }) { text = it } }
+        Jelly("Stage") {
+          if (!working) {
+            add(listOf(Change(if (sha.isEmpty()) "upload" else "edit", path, sha, text.toByteArray())))
+            editing = null; note = ""
+          }
+        }
+        Jelly("Cancel") { editing = null; note = "" }
+      }
+    }
+    return
+  }
   Column(Modifier.fillMaxSize().padding(bottom = 90.dp), Arrangement.spacedBy(8.dp)) {
     SearchPill(query) { query = it }
     Text("/$dir", fontFamily = Cool, fontSize = 20.sp, color = Cornflower)
@@ -217,6 +273,25 @@ class MainActivity : ComponentActivity() {
     if (note.isNotEmpty()) Text(note, color = Cornflower)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
       Jelly("Upload") { upload.launch(arrayOf("*/*")) }
+      Jelly("New folder") { making = "folder" }
+      Jelly("New file") { making = "file" }
+      val one = picked.singleOrNull()
+      if (one != null) Jelly("Open", working) {
+        task({
+          val (sha, data) = repo.read(one)
+          val body = data.decodeToString()
+          check(data.size < 200_000 && 0.toByte() !in data && body.toByteArray().contentEquals(data)) { "Only text files under 200 KB can be edited" }
+          sha to body
+        }) { (sha, body) -> editing = one to sha; text = body; picked = emptySet() }
+      }
+      if (one != null && one.endsWith(".zip", true)) Jelly("Extract", working) {
+        task({ unzip(repo.read(one).second) }) { found ->
+          val into = one.dropLast(4)
+          val changes = found.map { (n, d) -> Change("upload", "$into/$n", data = d) }
+          val clash = changes.firstOrNull { exists(it.path) }
+          if (clash != null) { note = "${clash.path} already exists" } else { add(changes) }
+        }
+      }
       if (picked.isNotEmpty()) {
         Jelly("Move") { add(picked.map { Change("move", it, inFolder(it.substringAfterLast('/'))) }) }
         Jelly("Zip") { val zip = target.trim().trim('/').ifEmpty { "archive" }.removeSuffix(".zip") + ".zip"
@@ -226,10 +301,11 @@ class MainActivity : ComponentActivity() {
     }
     if (staged.isNotEmpty()) {
       Text(staged.groupBy { it.type }.map { "${it.value.size} ${it.key}" }.joinToString(", "))
+      OutlinedTextField(message, { message = it }, Modifier.fillMaxWidth(), label = { Text("Commit message (optional)") }, singleLine = true)
       Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Jelly("Hold to save changes", busy, holdMs = 1200) {
           val c = staged
-          io({ repo.save(c); repo.files() }) { files = it; stage(emptyList()); saved = true }
+          io({ repo.save(c, message); repo.files() }) { files = it; stage(emptyList()); saved = true }
         }
         Jelly("Discard") { stage(emptyList()) }
       }
