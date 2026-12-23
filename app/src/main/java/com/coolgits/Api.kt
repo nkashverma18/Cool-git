@@ -109,11 +109,13 @@ class Repo(private val token: String, name: String) {
                 val e = zip.nextEntry ?: break
                 val parts = e.name.split('/')
                 if (e.isDirectory || e.name.startsWith("/") || ".." in parts || ".git" in parts) continue
-                val path = c.path + "/" + e.name
-                free(path)
+                val path = if (c.path.isEmpty()) e.name else c.path + "/" + e.name
+                // Existing files are replaced, unless another staged change also touches them.
+                check(changes.none { it !== c && (it.path == path || it.to == path) }) { "$path has another staged change" }
+                taken.add(path)
                 val data = zip.readBytes()
                 check(data.size <= 100_000_000) { "${e.name} is over GitHub's 100 MB file limit" }
-                val item = JSONObject().put("path", path).put("mode", "100644").put("type", "blob")
+                val item = JSONObject().put("path", path).put("mode", old[path]?.getString("mode") ?: "100644").put("type", "blob")
                 val text = if (data.size < 100_000 && 0.toByte() !in data) data.decodeToString() else null
                 if (text != null && text.toByteArray().contentEquals(data)) item.put("content", text)
                 else item.put("sha", blob(data))

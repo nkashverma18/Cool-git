@@ -294,8 +294,8 @@ class MainActivity : ComponentActivity() {
         }) { (sha, body) -> editing = one to sha; text = body; picked = emptySet() }
       }
       if (one != null && one.endsWith(".zip", true)) Jelly("Extract") {
-        val into = one.dropLast(4)
-        if (exists(into)) { note = "$into already exists" } else { add(listOf(Change("extract", into, one, from = listOf(one)))) }
+        add(listOf(Change("extract", one.substringBeforeLast('/', ""), one, from = listOf(one))))
+        note = "On save, files with the same name will be replaced"
       }
       Jelly("Get latest APK", working) { saveApk.launch("app.apk") }
       if (picked.isNotEmpty()) {
