@@ -158,7 +158,7 @@ class MainActivity : ComponentActivity() {
   }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable fun Files(repo: Repo, ai: Pair<String, String>, busy: Boolean, staged: List<Change>, stage: (List<Change>) -> Unit,
   io: (() -> List<String>, (List<String>) -> Unit) -> Unit) {
   var files by remember { mutableStateOf<List<String>?>(null) }
@@ -214,6 +214,16 @@ class MainActivity : ComponentActivity() {
       } finally { tmp.delete() }
     }) { note = "APK saved" }
   }
+  fun open(p: String) {
+    if (!working) task({
+      val (sha, data) = repo.read(p)
+      val body = data.decodeToString()
+      check(data.size < 200_000 && 0.toByte() !in data && body.toByteArray().contentEquals(data)) { "Only text files under 200 KB can be opened. Hold to select." }
+      sha to body
+    }) { (sha, body) -> editing = p to sha; text = body }
+  }
+  fun expanded() = picked.flatMap { p -> if (p.endsWith("/")) files.orEmpty().filter { it.startsWith(p) } else listOf(p) }.distinct()
+  val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
   making?.let { kind ->
     var name by remember { mutableStateOf("") }
     AlertDialog(onDismissRequest = { making = null }, title = { Text("New $kind") },
@@ -253,6 +263,7 @@ class MainActivity : ComponentActivity() {
   }
   Column(Modifier.fillMaxSize().padding(bottom = 90.dp), Arrangement.spacedBy(8.dp)) {
     SearchPill(query) { query = it }
+    BackHandler(picked.isNotEmpty()) { picked = emptySet() }
     Text("/$dir", fontFamily = Cool, fontSize = 20.sp, color = Cornflower)
     val list = files
     val used = staged.flatMap { listOf(it.path) + it.from }.toSet()
@@ -267,11 +278,24 @@ class MainActivity : ComponentActivity() {
         itemsIndexed(shown, key = { _, f -> f }) { i, f ->
           val folder = f.endsWith("/")
           val chosen = f in picked
+          val blocked = if (folder) used.any { it.startsWith(f) } else f in used
           Row(Modifier.animateItem().pop(i).fillMaxWidth().clip(Leaf)
             .background(if (chosen) Sapphire.copy(0.55f) else Cornflower.copy(0.16f))
-            .clickable(f !in used) { if (folder) { dir = f.dropLast(1) } else { picked = if (chosen) picked - f else picked + f } }
+            .combinedClickable(
+              onLongClick = {
+                if (!blocked) {
+                  haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                  picked = picked + f
+                }
+              },
+              onClick = {
+                if (picked.isNotEmpty()) { if (!blocked) picked = if (chosen) picked - f else picked + f }
+                else if (folder) { dir = f.dropLast(1) }
+                else if (f.endsWith(".zip", true)) { if (!blocked) picked = setOf(f) }
+                else if (!blocked) { open(f) }
+              })
             .padding(18.dp, 14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(if (folder) Icons.Rounded.Folder else if (chosen) Icons.Rounded.CheckCircle else Icons.Rounded.Description, null, tint = Cornflower)
+            Icon(if (chosen) Icons.Rounded.CheckCircle else if (folder) Icons.Rounded.Folder else Icons.Rounded.Description, null, tint = Cornflower)
             val name = if (query.isEmpty()) f.removeSuffix("/").substringAfterLast('/') else f
             Text(if (f in used) "$name (staged)" else name, Modifier.padding(start = 14.dp))
           }
@@ -285,24 +309,23 @@ class MainActivity : ComponentActivity() {
       Jelly("New folder") { making = "folder" }
       Jelly("New file") { making = "file" }
       val one = picked.singleOrNull()
-      if (one != null) Jelly("Open", working) {
-        task({
-          val (sha, data) = repo.read(one)
-          val body = data.decodeToString()
-          check(data.size < 200_000 && 0.toByte() !in data && body.toByteArray().contentEquals(data)) { "Only text files under 200 KB can be edited" }
-          sha to body
-        }) { (sha, body) -> editing = one to sha; text = body; picked = emptySet() }
-      }
       if (one != null && one.endsWith(".zip", true)) Jelly("Extract") {
         add(listOf(Change("extract", one.substringBeforeLast('/', ""), one, from = listOf(one))))
         note = "On save, files with the same name will be replaced"
       }
       Jelly("Get latest APK", working) { saveApk.launch("app.apk") }
       if (picked.isNotEmpty()) {
-        Jelly("Move") { add(picked.map { Change("move", it, inFolder(it.substringAfterLast('/'))) }) }
+        Jelly("Move") {
+          add(picked.flatMap { p ->
+            val parent = p.removeSuffix("/").substringBeforeLast('/', "")
+            val inside = if (p.endsWith("/")) files.orEmpty().filter { it.startsWith(p) } else listOf(p)
+            inside.map { Change("move", it, inFolder(if (parent.isEmpty()) it else it.removePrefix("$parent/"))) }
+          }.distinctBy { it.path })
+        }
         Jelly("Zip") { val zip = target.trim().trim('/').ifEmpty { "archive" }.removeSuffix(".zip") + ".zip"
-          add(listOf(Change("zip", if (dir.isEmpty()) zip else "$dir/$zip", from = picked.toList()))) }
-        Jelly("Delete") { add(picked.map { Change("delete", it) }) }
+          add(listOf(Change("zip", if (dir.isEmpty()) zip else "$dir/$zip", from = expanded()))) }
+        Jelly("Delete") { add(expanded().map { Change("delete", it) }) }
+        Jelly("Cancel (${picked.size})") { picked = emptySet() }
       }
     }
     if (staged.isNotEmpty()) {

@@ -133,7 +133,7 @@ class Repo(private val token: String, name: String) {
           val bytes = java.io.ByteArrayOutputStream()
           ZipOutputStream(bytes).use { zip ->
             c.from.forEach {
-              zip.putNextEntry(ZipEntry(it))
+              zip.putNextEntry(ZipEntry(it.removePrefix(c.path.substringBeforeLast('/', "").let { d -> if (d.isEmpty()) "" else "$d/" })))
               zip.write(Base64.getMimeDecoder().decode(get("/git/blobs/" + src(it).getString("sha")).getString("content")))
             }
           }
