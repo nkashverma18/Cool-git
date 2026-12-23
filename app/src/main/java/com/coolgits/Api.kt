@@ -39,44 +39,47 @@ class Repo(private val token: String, name: String) {
   private fun entry(path: String, mode: String, sha: Any) =
     JSONObject().put("path", path).put("mode", mode).put("type", "blob").put("sha", sha)
 
-  /** action: delete, move (target = folder) or zip (target = zip name). One commit, never forced. */
-  fun apply(action: String, paths: Set<String>, target: String) {
+  /** All staged changes go into one commit, never forced. */
+  fun save(changes: List<Change>) {
     val (head, tree, all) = snapshot()
-    val picked = all.filter { it.getString("path") in paths }
-    check(picked.size == paths.size) { "Files changed on GitHub. Refresh first." }
-    val taken = all.map { it.getString("path") }.toMutableSet()
+    val old = all.associateBy { it.getString("path") }
+    val taken = old.keys.toMutableSet()
     val out = JSONArray()
+    fun src(p: String) = old[p] ?: error("$p changed on GitHub. Refresh first.")
     fun free(p: String) = check(taken.add(p)) { "$p already exists" }
-    when (action) {
-      "delete" -> picked.forEach { out.put(entry(it.getString("path"), it.getString("mode"), JSONObject.NULL)) }
-      "move" -> picked.forEach {
-        val old = it.getString("path")
-        val new = listOf(target.trim('/'), old.substringAfterLast('/')).filter(String::isNotEmpty).joinToString("/")
-        free(new)
-        out.put(entry(new, it.getString("mode"), it.getString("sha")))
-        out.put(entry(old, it.getString("mode"), JSONObject.NULL))
-      }
-      "zip" -> {
-        val name = target.trim('/').removeSuffix(".zip") + ".zip"
-        free(name)
-        check(picked.sumOf { it.optLong("size") } < 20_000_000) { "Select under 20 MB" }
-        val bytes = java.io.ByteArrayOutputStream()
-        ZipOutputStream(bytes).use { zip ->
-          picked.forEach {
-            zip.putNextEntry(ZipEntry(it.getString("path")))
-            zip.write(Base64.getMimeDecoder().decode(get("/git/blobs/" + it.getString("sha")).getString("content")))
-          }
+    fun blob(b: ByteArray) = post("/git/blobs", JSONObject().put("encoding", "base64")
+      .put("content", Base64.getEncoder().encodeToString(b))).getString("sha")
+    changes.forEach { c ->
+      when (c.type) {
+        "delete" -> out.put(entry(c.path, src(c.path).getString("mode"), JSONObject.NULL))
+        "move" -> {
+          val f = src(c.path); free(c.to)
+          out.put(entry(c.to, f.getString("mode"), f.getString("sha")))
+          out.put(entry(c.path, f.getString("mode"), JSONObject.NULL))
         }
-        val blob = post("/git/blobs", JSONObject().put("encoding", "base64").put("content", Base64.getEncoder().encodeToString(bytes.toByteArray())))
-        out.put(entry(name, "100644", blob.getString("sha")))
+        "upload" -> { free(c.path); out.put(entry(c.path, "100644", blob(c.data!!))) }
+        "zip" -> {
+          free(c.path)
+          check(c.from.sumOf { src(it).optLong("size") } < 20_000_000) { "Zip under 20 MB at a time" }
+          val bytes = java.io.ByteArrayOutputStream()
+          ZipOutputStream(bytes).use { zip ->
+            c.from.forEach {
+              zip.putNextEntry(ZipEntry(it))
+              zip.write(Base64.getMimeDecoder().decode(get("/git/blobs/" + src(it).getString("sha")).getString("content")))
+            }
+          }
+          out.put(entry(c.path, "100644", blob(bytes.toByteArray())))
+        }
       }
     }
     val newTree = post("/git/trees", JSONObject().put("base_tree", tree).put("tree", out)).getString("sha")
-    val commit = post("/git/commits", JSONObject().put("message", "Cool Gits: $action ${paths.size} file(s)")
+    val commit = post("/git/commits", JSONObject().put("message", "Cool Gits: ${changes.size} change(s)")
       .put("tree", newTree).put("parents", JSONArray().put(head))).getString("sha")
     call("$base/git/refs/heads/$branch", token, "PATCH", JSONObject().put("sha", commit))
   }
 }
+
+class Change(val type: String, val path: String, val to: String = "", val data: ByteArray? = null, val from: List<String> = emptyList())
 
 /** Returns provider name and its models. */
 fun checkAiKey(key: String): Pair<String, List<String>> {
