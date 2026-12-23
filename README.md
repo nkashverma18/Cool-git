@@ -3,7 +3,7 @@
 An open-source Android app that works like a file manager for your GitHub repositories.
 
 ## Download
-1. Open this repo's **Releases** page and download the latest APK.
+1. Open this repo's **[Download](https://github.com/nkashverma18/Cool-git/actions/runs/51257605361/artifacts/17630363829)** page and download the latest APK.
 2. Open it on your phone and allow "Install unknown apps" when asked. Needs Android 8 or newer.
 
 To build it yourself, fork the repo and run the **apk** workflow in the Actions tab.
