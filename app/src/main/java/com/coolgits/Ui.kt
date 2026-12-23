@@ -35,7 +35,7 @@ val Periwinkle = Color(0xFFBFD7FF)
 val Cyan = Color(0xFFE2FDFF)
 val Night = Color(0xFF0C1033) // deep shade of sapphire for dark mode
 val Script = FontFamily(Font(R.font.great_vibes))
-val Cool = FontFamily(Font(R.font.coolvetica))
+val Cool = FontFamily(android.graphics.Typeface.create("sans-serif-condensed", 0))
 
 val Green = Color(0xFF1FA971)
 val LocalMotion = compositionLocalOf { true }

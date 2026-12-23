@@ -6,6 +6,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.*
 import java.util.Base64
 import java.util.zip.*
+import java.io.File
 
 private val http = OkHttpClient.Builder().readTimeout(120, java.util.concurrent.TimeUnit.SECONDS).build()
 
@@ -15,6 +16,14 @@ fun call(url: String, token: String, method: String = "GET", body: JSONObject? =
   http.newCall(req).execute().use {
     check(it.isSuccessful) { "Request failed (${it.code})" }
     return it.body!!.string()
+  }
+}
+
+fun download(url: String, token: String, to: File, accept: String = "application/vnd.github+json") {
+  val req = Request.Builder().url(url).header("Authorization", "Bearer $token").header("Accept", accept).build()
+  http.newCall(req).execute().use { res ->
+    check(res.isSuccessful) { "Download failed (${res.code})" }
+    to.outputStream().use { res.body!!.byteStream().copyTo(it) }
   }
 }
 
@@ -41,6 +50,21 @@ class Repo(private val token: String, name: String) {
     return sha to Base64.getMimeDecoder().decode(get("/git/blobs/$sha").getString("content"))
   }
 
+  fun downloadApk(to: File) {
+    val art = get("/actions/artifacts?per_page=20").getJSONArray("artifacts").objects()
+      .firstOrNull { !it.getBoolean("expired") } ?: error("No build found in this repo")
+    val tmp = File.createTempFile("art", null)
+    try {
+      download(art.getString("archive_download_url"), token, tmp)
+      ZipInputStream(tmp.inputStream().buffered()).use { zip ->
+        while (true) {
+          val e = zip.nextEntry ?: error("No APK in the latest artifact")
+          if (e.name.endsWith(".apk")) { to.outputStream().use { zip.copyTo(it) }; return }
+        }
+      }
+    } finally { tmp.delete() }
+  }
+
   fun files() = snapshot().third.map { it.getString("path") }
 
   private fun entry(path: String, mode: String, sha: Any) =
@@ -51,7 +75,14 @@ class Repo(private val token: String, name: String) {
     val (head, tree, all) = snapshot()
     val old = all.associateBy { it.getString("path") }
     val taken = old.keys.toMutableSet()
-    val out = JSONArray()
+    var out = JSONArray()
+    var root = tree
+    var held = 0
+    fun flush() {
+      if (out.length() == 0) return
+      root = post("/git/trees", JSONObject().put("base_tree", root).put("tree", out)).getString("sha")
+      out = JSONArray(); held = 0
+    }
     fun src(p: String) = old[p] ?: error("$p changed on GitHub. Refresh first.")
     fun free(p: String) = check(taken.add(p)) { "$p already exists" }
     fun blob(b: ByteArray) = post("/git/blobs", JSONObject().put("encoding", "base64")
@@ -69,6 +100,30 @@ class Repo(private val token: String, name: String) {
           check(f.getString("sha") == c.to) { "${c.path} changed on GitHub. Discard and edit again." }
           out.put(entry(c.path, f.getString("mode"), blob(c.data!!)))
         }
+        "extract" -> {
+          val tmp = File.createTempFile("zip", null)
+          try {
+            download("$base/git/blobs/" + src(c.to).getString("sha"), token, tmp, "application/vnd.github.raw+json")
+            ZipInputStream(tmp.inputStream().buffered()).use { zip ->
+              while (true) {
+                val e = zip.nextEntry ?: break
+                val parts = e.name.split('/')
+                if (e.isDirectory || e.name.startsWith("/") || ".." in parts || ".git" in parts) continue
+                val path = c.path + "/" + e.name
+                free(path)
+                val data = zip.readBytes()
+                check(data.size <= 100_000_000) { "${e.name} is over GitHub's 100 MB file limit" }
+                val item = JSONObject().put("path", path).put("mode", "100644").put("type", "blob")
+                val text = if (data.size < 100_000 && 0.toByte() !in data) data.decodeToString() else null
+                if (text != null && text.toByteArray().contentEquals(data)) item.put("content", text)
+                else item.put("sha", blob(data))
+                out.put(item)
+                held += data.size
+                if (held > 4_000_000 || out.length() >= 500) flush()
+              }
+            }
+          } finally { tmp.delete() }
+        }
         "upload" -> { free(c.path); out.put(entry(c.path, "100644", blob(c.data!!))) }
         "zip" -> {
           free(c.path)
@@ -84,9 +139,9 @@ class Repo(private val token: String, name: String) {
         }
       }
     }
-    val newTree = post("/git/trees", JSONObject().put("base_tree", tree).put("tree", out)).getString("sha")
+    flush()
     val commit = post("/git/commits", JSONObject().put("message", message.ifBlank { "Cool Gits: ${changes.size} change(s)" })
-      .put("tree", newTree).put("parents", JSONArray().put(head))).getString("sha")
+      .put("tree", root).put("parents", JSONArray().put(head))).getString("sha")
     call("$base/git/refs/heads/$branch", token, "PATCH", JSONObject().put("sha", commit))
   }
 }
@@ -121,27 +176,3 @@ fun askAi(key: String, model: String, instruction: String, file: String): String
   return if (out.startsWith("```")) out.substringAfter('\n').substringBeforeLast("```") else out
 }
 
-fun unzip(bytes: ByteArray): List<Pair<String, ByteArray>> {
-  val out = mutableListOf<Pair<String, ByteArray>>()
-  var total = 0
-  ZipInputStream(bytes.inputStream()).use { zip ->
-    val buf = ByteArray(8192)
-    while (true) {
-      val e = zip.nextEntry ?: break
-      val parts = e.name.split('/')
-      if (e.isDirectory || e.name.startsWith("/") || ".." in parts || ".git" in parts) continue
-      val data = java.io.ByteArrayOutputStream()
-      while (true) {
-        val n = zip.read(buf)
-        if (n < 0) break
-        total += n
-        check(total < 20_000_000) { "Zip is over 20 MB when opened" }
-        data.write(buf, 0, n)
-      }
-      out.add(e.name to data.toByteArray())
-      check(out.size <= 200) { "Zip has more than 200 files" }
-    }
-  }
-  check(out.isNotEmpty()) { "No files found in this zip" }
-  return out
-}

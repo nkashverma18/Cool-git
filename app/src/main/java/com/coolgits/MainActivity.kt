@@ -205,6 +205,15 @@ class MainActivity : ComponentActivity() {
     }
   }
   fun exists(p: String) = files.orEmpty().any { it == p || it.startsWith("$p/") } || staged.any { it.path == p }
+  val saveApk = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.android.package-archive")) { uri ->
+    if (uri != null) task({
+      val tmp = java.io.File.createTempFile("app", ".apk")
+      try {
+        repo.downloadApk(tmp)
+        context.contentResolver.openOutputStream(uri)!!.use { out -> tmp.inputStream().use { it.copyTo(out) } }
+      } finally { tmp.delete() }
+    }) { note = "APK saved" }
+  }
   making?.let { kind ->
     var name by remember { mutableStateOf("") }
     AlertDialog(onDismissRequest = { making = null }, title = { Text("New $kind") },
@@ -284,14 +293,11 @@ class MainActivity : ComponentActivity() {
           sha to body
         }) { (sha, body) -> editing = one to sha; text = body; picked = emptySet() }
       }
-      if (one != null && one.endsWith(".zip", true)) Jelly("Extract", working) {
-        task({ unzip(repo.read(one).second) }) { found ->
-          val into = one.dropLast(4)
-          val changes = found.map { (n, d) -> Change("upload", "$into/$n", data = d) }
-          val clash = changes.firstOrNull { exists(it.path) }
-          if (clash != null) { note = "${clash.path} already exists" } else { add(changes) }
-        }
+      if (one != null && one.endsWith(".zip", true)) Jelly("Extract") {
+        val into = one.dropLast(4)
+        if (exists(into)) { note = "$into already exists" } else { add(listOf(Change("extract", into, one, from = listOf(one)))) }
       }
+      Jelly("Get latest APK", working) { saveApk.launch("app.apk") }
       if (picked.isNotEmpty()) {
         Jelly("Move") { add(picked.map { Change("move", it, inFolder(it.substringAfterLast('/'))) }) }
         Jelly("Zip") { val zip = target.trim().trim('/').ifEmpty { "archive" }.removeSuffix(".zip") + ".zip"
